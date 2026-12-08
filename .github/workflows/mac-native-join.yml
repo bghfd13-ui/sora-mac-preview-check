@@ -6,6 +6,10 @@ on:
         description: Match the transport format of the deployed RCC
         type: boolean
         default: false
+      match_windows:
+        description: Test the existing Windows player connection profile
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -17,6 +21,7 @@ jobs:
       - name: Verify the published preview
         env:
           SORA_MATCH_ENCRYPTION: ${{ inputs.match_encryption }}
+          SORA_MATCH_WINDOWS: ${{ inputs.match_windows }}
         shell: bash
         run: |
           set -euo pipefail
@@ -67,9 +72,12 @@ jobs:
               "DFLogNetworkJoin": "140",
               "DFLogNetworkJoinDetails": "141",
           }
-          if os.environ.get("SORA_MATCH_ENCRYPTION") == "true":
+          windows_profile = os.environ.get("SORA_MATCH_WINDOWS") == "true"
+          if windows_profile or os.environ.get("SORA_MATCH_ENCRYPTION") == "true":
               settings["DFFlagTrustVersionedEncryptionFormat"] = False
               settings["DFFlagUseCharArrayForKeyMaterial"] = False
+          if windows_profile:
+              settings["FFlagDebugLocalRccServerConnection"] = True
           Path(sys.argv[1]).write_text(json.dumps(settings))
           PY
           echo 'disabled' > diagnostics-mode
@@ -82,7 +90,7 @@ jobs:
             codesign --force --sign - "$engine"
             codesign --force --sign - "$SORA_TEST_PLAYER"
             codesign --verify --deep --strict "$SORA_TEST_PLAYER"
-            if [[ "$SORA_MATCH_ENCRYPTION" == true ]]; then
+            if [[ "$SORA_MATCH_ENCRYPTION" == true || "$SORA_MATCH_WINDOWS" == true ]]; then
               echo 'Could not load a signed test bundle with the matching transport format'
               exit 1
             fi
@@ -180,6 +188,7 @@ jobs:
               'customLogsLoaded': r'LoadClientSettingsFromLocal:\s*"\{|DFLogRakNetConnectTrace.*165',
               'formatFlagFalse': r'DFFlagTrustVersionedEncryptionFormat["\s]*:\s*"?false',
               'arrayFlagFalse': r'DFFlagUseCharArrayForKeyMaterial["\s]*:\s*"?false',
+              'windowsConnectionProfile': r'FFlagDebugLocalRccServerConnection["\s]*:\s*"?true',
           }
           events = dict.fromkeys(patterns, 0)
           categories = set()
