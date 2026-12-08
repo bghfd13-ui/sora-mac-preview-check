@@ -1,0 +1,97 @@
+name: SORA Mac authenticated join
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - name: Verify the published preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          curl --fail --silent --show-error --retry 2 -A 'Mozilla/5.0 (SORA release verification)' -o preview.dmg https://soraproject.cc/SORA-Mac-Setup-0.1.6-preview.dmg
+          echo 'd7d394d68b2b28da708a980920073bbe0b625e501f524fbc926d4d7dd0d37308  preview.dmg' | shasum -a 256 -c
+          mkdir mount payload
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mount" preview.dmg
+          trap 'hdiutil detach "$PWD/mount" || true' EXIT
+          setup="$PWD/mount/Install SORA.app"
+          codesign --verify --deep --strict "$setup"
+          resources="$setup/Contents/Resources"
+          ditto -x -k "$resources/player.zip" "$PWD/payload"
+          export SORA_GUI_PACKAGE="$PWD/payload/SORA Mac Preview"
+          export SORA_TEST_PLAYER="$PWD/SORA Mac Preview.app"
+          python3 - "$resources/install-player.sh" <<'PY'
+          import sys
+          from pathlib import Path
+          script = Path(sys.argv[1]).read_text()
+          checkpoint = 'if [[ -n "$check_root" ]]; then exit 0; fi'
+          assert script.count(checkpoint) == 1
+          stage = 'if [[ -n "$check_root" ]]; then /usr/bin/ditto "$candidate" "$SORA_TEST_PLAYER"; exit 0; fi'
+          Path('stage-player.sh').write_text(script.replace(checkpoint, stage, 1))
+          PY
+          SORA_INSTALL_CHECK_ONLY=1 /bin/bash stage-player.sh
+          codesign --verify --deep --strict "$SORA_TEST_PLAYER"
+          "$SORA_TEST_PLAYER/Contents/MacOS/SoraMac" --version
+          cert="$SORA_TEST_PLAYER/Contents/Resources/sora-root.pem"
+          for host in www.silrev.biz assetgame.silrev.biz clientsettingscdn.silrev.biz clientsettings.silrev.biz; do
+            printf '46.8.237.19 %s\n' "$host"
+          done | sudo tee -a /etc/hosts >/dev/null
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert"
+          curl --fail --silent --show-error --cacert "$cert" +            'https://www.silrev.biz/Game/PlaceLauncher.ashx?request=RequestGame&placeId=0' -o /dev/null
+      - name: Open the isolated QA game and summarize the native log
+        env:
+          SORA_MAC_QA_LINK: ${{ secrets.SORA_MAC_QA_LINK }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$SORA_MAC_QA_LINK" ]]; then
+            echo 'No isolated QA launch link configured'
+            exit 1
+          fi
+          touch native-start
+          launcher="$PWD/SORA Mac Preview.app/Contents/MacOS/SoraMac"
+          /usr/bin/env -u SORA_MAC_QA_LINK "$launcher" "$SORA_MAC_QA_LINK" > launcher-console.log 2>&1 &
+          launcher_pid=$!
+          trap 'kill "$launcher_pid" 2>/dev/null || true' EXIT
+          unset SORA_MAC_QA_LINK
+          sleep 42
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+
+          started = Path('native-start').stat().st_mtime
+          library = Path.home() / 'Library'
+          stage_log = library / 'Application Support/SORA/MacPreview/launcher.log'
+          stages = set()
+          if stage_log.is_file() and stage_log.stat().st_mtime >= started:
+              stages = set(re.findall(r' (engine-process-started|launch-start-failed|launch-validation-failed|engine-process-exited--?[0-9]+)$', stage_log.read_text(errors='replace'), re.M))
+          roots = [library / 'Logs/Roblox', library / 'Logs/SORA', library / 'Logs/SoraGame']
+          logs = {p for root in roots for p in root.glob('*.log') if p.is_file() and p.stat().st_mtime >= started}
+          patterns = {
+              'invalidPassword': r'invalid[ _-]*password',
+              'invalidTicket': r'invalid[ _-]*(?:client[ _-]*)?ticket|ticket[ _-]*verification[ _-]*failed',
+              'versionRejected': r'out of date|incompatible protocol|protocol mismatch|\(ID\s*=\s*24\)',
+              'transportAccepted': r'connection accepted|assigned peer id',
+              'replicationStarted': r'JoinDataItem|join snapshot|CreateClientReplicator',
+              'trustRejected': r'trust check failed',
+              'graphicsError': r'failed to initialize (?:graphics|metal)|no suitable graphics',
+              'timedOut': r'connection (?:timed out|timeout)|\(ID\s*=\s*17\)',
+          }
+          events = dict.fromkeys(patterns, 0)
+          for file in sorted(logs | {Path('launcher-console.log')}):
+              with file.open('rb') as stream:
+                  stream.seek(max(file.stat().st_size - 4000000, 0))
+                  for line in stream.read().decode('utf-8', errors='replace').splitlines():
+                      for name, pattern in patterns.items():
+                          events[name] += bool(re.search(pattern, line, re.I))
+          print('SORA_NATIVE_JOIN_SUMMARY ' + json.dumps({
+              'launcherStages': sorted(stages), 'nativeLogCount': len(logs), 'events': events
+          }, sort_keys=True))
+          if 'engine-process-started' not in stages:
+              raise SystemExit('Native engine did not start')
+          PY
