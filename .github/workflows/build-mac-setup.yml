@@ -1,0 +1,247 @@
+name: Build SORA Mac Setup
+'on':
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  setup:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Build and test the SORA disk image
+        shell: bash
+        run: |
+          mkdir -p installer-source
+          cat > installer-source/SoraSetup.swift <<'SORA_FILE_0'
+          import AppKit
+
+          private func startInstaller(checkOnly: Bool) throws -> Process {
+              guard let resources = Bundle.main.resourceURL else { throw CocoaError(.fileNoSuchFile) }
+              let process = Process()
+              process.executableURL = URL(fileURLWithPath: "/bin/bash")
+              process.arguments = [resources.appendingPathComponent("unpack-player.sh").path]
+              var environment = ProcessInfo.processInfo.environment
+              environment["SORA_INSTALL_CHECK_ONLY"] = checkOnly ? "1" : "0"
+              process.environment = environment
+              return process
+          }
+
+          private func runCheck() -> Int32 {
+              do {
+                  let process = try startInstaller(checkOnly: true)
+                  try process.run()
+                  process.waitUntilExit()
+                  return process.terminationStatus
+              } catch {
+                  FileHandle.standardError.write(Data("Installer startup failed: \(error)\n".utf8))
+                  return 1
+              }
+          }
+
+          final class Setup: NSObject, NSApplicationDelegate {
+              private var window: NSWindow?
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  NSApp.activate(ignoringOtherApps: true)
+                  let prompt = NSAlert()
+                  prompt.messageText = "Install SORA Player?"
+                  prompt.informativeText = "SORA will be added to your Applications folder. macOS will ask you to approve the SORA server certificate and network settings. Then install finishes and you can press Play on the SORA website."
+                  prompt.addButton(withTitle: "Install SORA")
+                  prompt.addButton(withTitle: "Cancel")
+                  guard prompt.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return }
+                  showProgress()
+                  DispatchQueue.global(qos: .userInitiated).async {
+                      do {
+                          let process = try startInstaller(checkOnly: false)
+                          let output = Pipe()
+                          process.standardOutput = output
+                          process.standardError = output
+                          try process.run()
+                          let details = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                          process.waitUntilExit()
+                          DispatchQueue.main.async { self.finished(success: process.terminationStatus == 0, details: details) }
+                      } catch {
+                          DispatchQueue.main.async { self.finished(success: false, details: error.localizedDescription) }
+                      }
+                  }
+              }
+
+              private func showProgress() {
+                  let frame = NSRect(x: 0, y: 0, width: 360, height: 118)
+                  let progress = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+                  progress.title = "SORA Setup"
+                  let spinner = NSProgressIndicator(frame: NSRect(x: 164, y: 62, width: 32, height: 32))
+                  spinner.style = .spinning
+                  spinner.startAnimation(nil)
+                  let label = NSTextField(labelWithString: "Installing SORA Player…")
+                  label.frame = NSRect(x: 20, y: 23, width: 320, height: 23)
+                  label.alignment = .center
+                  progress.contentView?.addSubview(spinner)
+                  progress.contentView?.addSubview(label)
+                  progress.center()
+                  progress.makeKeyAndOrderFront(nil)
+                  window = progress
+              }
+
+              private func finished(success: Bool, details: String) {
+                  window?.orderOut(nil)
+                  NSApp.activate(ignoringOtherApps: true)
+                  let result = NSAlert()
+                  result.alertStyle = success ? .informational : .warning
+                  result.messageText = success ? "SORA is ready" : "SORA could not finish installing"
+                  let lastLines = details.split(separator: "\n").suffix(4).joined(separator: "\n")
+                  result.informativeText = success ? "Open the SORA website and press Play on any 2021 game." : lastLines
+                  result.addButton(withTitle: success ? "Open SORA" : "Close")
+                  if success { result.addButton(withTitle: "Done") }
+                  if result.runModal() == .alertFirstButtonReturn && success {
+                      NSWorkspace.shared.open(URL(string: "https://soraproject.cc/")!)
+                  }
+                  NSApp.terminate(nil)
+              }
+          }
+
+          if CommandLine.arguments.dropFirst().first == "--check-only" { exit(runCheck()) }
+          let application = NSApplication.shared
+          let setup = Setup()
+          application.delegate = setup
+          application.setActivationPolicy(.regular)
+          application.run()
+          SORA_FILE_0
+          cat > installer-source/build.sh <<'SORA_FILE_1'
+          #!/bin/bash
+          # Build a clickable macOS preview around the verified 0.1.4 release.
+          set -euo pipefail
+          source_dir=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
+          output_dir="$PWD/dist"
+          mkdir -p "$output_dir"
+          work=$(mktemp -d "${TMPDIR:-/tmp}/sora-gui-build.XXXXXX")
+          mount=""
+          cleanup() {
+              if [[ -n "$mount" ]]; then /usr/bin/hdiutil detach "$mount" >/dev/null 2>&1 || return; fi
+              /bin/rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+
+          if [[ $# == 1 ]]; then
+              cp -- "$1" "$work/player.zip"
+          else
+              /usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                  --user-agent 'Mozilla/5.0 (SORA release verification)' --output "$work/player.zip" \
+                  'https://soraproject.cc/SORA-Mac-Preview-0.1.4.zip'
+          fi
+          digest=$(/usr/bin/shasum -a 256 "$work/player.zip" | /usr/bin/awk '{print $1}')
+          [[ "$digest" == aa99e1d9a24d9a777c00bd3b50d4fbc3268854e72f471a323248cbf5663d7d5e ]]
+          /usr/bin/ditto -x -k "$work/player.zip" "$work/outer"
+          wrapper="$work/outer/SORA Mac Preview/Install SORA.command"
+          offset=$(/usr/bin/awk -F= '/^payload_offset=[0-9]+$/ {print $2; exit}' "$wrapper")
+          [[ "$offset" =~ ^[0-9]+$ ]]
+          /usr/bin/tail -c "+$offset" "$wrapper" > "$work/payload.zip"
+          /usr/bin/ditto -x -k "$work/payload.zip" "$work/inner"
+
+          app="$work/image/Install SORA.app"
+          resources="$app/Contents/Resources"
+          mkdir -p "$app/Contents/MacOS" "$resources"
+          python3 "$source_dir/prepare_worker.py" "$work/inner/SORA Mac Preview/Install SORA.command" "$resources/install-player.sh"
+          cp "$work/inner/SORA Mac Preview/.sora-install/SORA.app/Contents/Resources/Sora.icns" "$resources/Sora.icns"
+          cp "$work/payload.zip" "$resources/player.zip"
+          cp "$source_dir/unpack-player.sh" "$resources/unpack-player.sh"
+          xcrun swiftc -swift-version 5 -target x86_64-apple-macos12.0 -O "$source_dir/SoraSetup.swift" -o "$app/Contents/MacOS/SoraSetup"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+              <key>CFBundleExecutable</key><string>SoraSetup</string>
+              <key>CFBundleIdentifier</key><string>cc.soraproject.macpreview.setup</string>
+              <key>CFBundleName</key><string>Install SORA</string>
+              <key>CFBundleIconFile</key><string>Sora.icns</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleShortVersionString</key><string>0.1.4</string>
+              <key>CFBundleVersion</key><string>1</string>
+              <key>LSMinimumSystemVersion</key><string>12.0</string>
+              <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          /usr/bin/plutil -lint "$app/Contents/Info.plist"
+          /usr/bin/codesign --force --sign - "$app"
+          /usr/bin/codesign --verify --deep --strict "$app"
+          dmg="$output_dir/SORA-Mac-Setup-0.1.4-preview.dmg"
+          /usr/bin/hdiutil create -ov -volname 'SORA Setup' -srcfolder "$work/image" -fs HFS+ -format UDZO "$dmg"
+          mount="$work/mounted"
+          mkdir "$mount"
+          /usr/bin/hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          mounted_app="$mount/Install SORA.app"
+          /usr/bin/codesign --verify --deep --strict "$mounted_app"
+          "$mounted_app/Contents/MacOS/SoraSetup" --check-only
+          /usr/bin/hdiutil detach "$mount"
+          mount=""
+          (cd "$output_dir" && /usr/bin/shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+          echo 'PASS: Downloaded DMG mounted, setup signature verified, and the bundled launcher started.'
+          SORA_FILE_1
+          cat > installer-source/unpack-player.sh <<'SORA_FILE_2'
+          #!/bin/bash
+          set -euo pipefail
+          resources=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
+          temp_root=$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)
+          work=$(/usr/bin/mktemp -d "${temp_root%/}/sora-setup.XXXXXX")
+          cleanup() {
+              if [[ "$work" == "${temp_root%/}"/sora-setup.* && -d "$work" && ! -L "$work" ]]; then
+                  /bin/rm -rf -- "$work"
+              fi
+          }
+          trap cleanup EXIT
+          /usr/bin/ditto -x -k "$resources/player.zip" "$work"
+          export SORA_GUI_PACKAGE="$work/SORA Mac Preview"
+          /bin/bash "$resources/install-player.sh"
+          SORA_FILE_2
+          cat > installer-source/prepare_worker.py <<'SORA_FILE_3'
+          """Use the SHA-pinned player installer with Finder-friendly input and output."""
+          from pathlib import Path
+          import sys
+
+
+          def main():
+              original = Path(sys.argv[1])
+              script = original.read_text(encoding='utf-8')
+
+              def replace_one(before, after):
+                  nonlocal script
+                  if script.count(before) != 1:
+                      raise ValueError(f'Unexpected base installer near {before!r}')
+                  script = script.replace(before, after, 1)
+
+              replace_one('cd -- "$(dirname -- "$0")"', 'cd -- "${SORA_GUI_PACKAGE:?Missing player payload}"')
+              replace_one('read -r -p "Press Enter to install, or Ctrl+C to cancel. " unused',
+                          '# The graphical installer has already collected consent.')
+              replace_one('/usr/sbin/softwareupdate --install-rosetta',
+                          'echo "Open Install SORA again and approve the Rosetta prompt."; exit 1')
+              replace_one('support="$HOME/Library/Application Support/SORA/MacPreview"\n',
+                          'check_root=""\n'
+                          'support="$HOME/Library/Application Support/SORA/MacPreview"\n'
+                          'if [[ "${SORA_INSTALL_CHECK_ONLY:-0}" == 1 ]]; then\n'
+                          '    check_root=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/sora-setup-check.XXXXXX")\n'
+                          '    trap \'rmdir "$check_root" 2>/dev/null || true\' EXIT\n'
+                          '    support="$check_root/support"\n'
+                          'fi\n')
+              replace_one('apps="$HOME/Applications"\n', 'apps="$HOME/Applications"\n'
+                          'if [[ -n "$check_root" ]]; then apps="$check_root/Applications"; fi\n')
+              replace_one('trap cleanup EXIT\n', 'trap \'cleanup; if [[ -n "$check_root" && -d "$check_root" ]]; then '
+                          '/bin/rm -rf -- "$check_root"; fi\' EXIT\n')
+              replace_one('phase="configuring the SORA certificate"',
+                          'if [[ -n "$check_root" ]]; then exit 0; fi\n'
+                          'phase="configuring the SORA certificate"')
+              replace_one('phase="opening the installed application"\n/usr/bin/open "$destination"',
+                          '# The graphical installer opens the website after installation.')
+              Path(sys.argv[2]).write_text(script, encoding='utf-8', newline='\n')
+
+
+          if __name__ == '__main__':
+              main()
+          SORA_FILE_3
+          bash installer-source/build.sh
+      - name: Save the tested disk image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SORA-Mac-Setup-0.1.4
+          path: dist/SORA-Mac-Setup-0.1.4-preview.dmg*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
