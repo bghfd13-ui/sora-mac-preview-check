@@ -42,7 +42,73 @@ jobs:
             printf '46.8.237.19 %s\n' "$host"
           done | sudo tee -a /etc/hosts >/dev/null
           sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert"
-          curl --fail --silent --show-error --cacert "$cert" +            'https://www.silrev.biz/Game/PlaceLauncher.ashx?request=RequestGame&placeId=0' -o /dev/null
+          curl --fail --silent --show-error --cacert "$cert" 'https://www.silrev.biz/Game/PlaceLauncher.ashx?request=RequestGame&placeId=0' -o /dev/null
+          engine="$SORA_TEST_PLAYER/Contents/Helpers/SoraGame.app"
+          settings="$engine/Contents/MacOS/ClientSettings"
+          test ! -e "$settings"
+          mkdir "$settings"
+          cat > "$settings/ClientAppSettings.json" <<'JSON'
+          {
+            "FLogNetwork": "7",
+            "FLogClientSettings": "7",
+            "DFLogRakNetConnectTrace": "165",
+            "DFLogNetworkJoin": "140",
+            "DFLogNetworkJoinDetails": "141"
+          }
+          JSON
+          echo 'disabled' > diagnostics-mode
+          if codesign --force --sign - "$engine" && codesign --force --sign - "$SORA_TEST_PLAYER" && codesign --verify --deep --strict "$SORA_TEST_PLAYER"; then
+            echo 'staged' > diagnostics-mode
+          else
+            rm "$settings/ClientAppSettings.json"
+            rmdir "$settings"
+            codesign --force --sign - "$engine"
+            codesign --force --sign - "$SORA_TEST_PLAYER"
+            codesign --verify --deep --strict "$SORA_TEST_PLAYER"
+          fi
+          cat > desktop.swift <<'SWIFT'
+          import AppKit
+          import Foundation
+          import Metal
+          import Vision
+
+          let screenshot = URL(fileURLWithPath: CommandLine.arguments[1])
+          let words = [
+              "failedToConnect": "failed to connect",
+              "outOfDate": "version is out of date",
+              "error279": "error code: 279",
+              "error610": "error code: 610",
+              "id24": "id = 24",
+              "disconnected": "disconnected",
+              "joining": "joining server",
+              "loading": "loading",
+              "leave": "leave"
+          ]
+          var matches: [String] = []
+          var recognized = false
+          if FileManager.default.fileExists(atPath: screenshot.path) {
+              let request = VNRecognizeTextRequest()
+              if (try? VNImageRequestHandler(url: screenshot).perform([request])) != nil {
+                  let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                  let text = lines.joined(separator: " ").lowercased()
+                  recognized = !lines.isEmpty
+                  matches = words.keys.filter { text.contains(words[$0]!) }.sorted()
+              }
+          }
+          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+          let clientWindows = windows.filter {
+              let owner = $0[kCGWindowOwnerName as String] as? String ?? ""
+              let layer = $0[kCGWindowLayer as String] as? Int ?? -1
+              return layer == 0 && (owner.localizedCaseInsensitiveContains("Roblox") || owner.localizedCaseInsensitiveContains("Sora"))
+          }.count
+          let result: [String: Any] = [
+              "screens": NSScreen.screens.count, "metal": MTLCreateSystemDefaultDevice() != nil,
+              "clientWindows": clientWindows, "recognizedText": recognized, "markers": matches
+          ]
+          let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+          print(String(decoding: data, as: UTF8.self))
+          SWIFT
+          xcrun swiftc desktop.swift -o desktop
       - name: Open the isolated QA game and summarize the native log
         env:
           SORA_MAC_QA_LINK: ${{ secrets.SORA_MAC_QA_LINK }}
@@ -59,7 +125,12 @@ jobs:
           launcher_pid=$!
           trap 'kill "$launcher_pid" 2>/dev/null || true' EXIT
           unset SORA_MAC_QA_LINK
-          sleep 42
+          for interval in 25 30 30; do
+            sleep "$interval"
+            /usr/sbin/screencapture -x "$RUNNER_TEMP/sora-qa-display.png" 2>/dev/null || true
+            ./desktop "$RUNNER_TEMP/sora-qa-display.png" >> desktop-events.jsonl
+            rm -f "$RUNNER_TEMP/sora-qa-display.png"
+          done
           python3 - <<'PY'
           import json, re
           from pathlib import Path
@@ -79,10 +150,12 @@ jobs:
               'transportAccepted': r'connection[ -]?accepted|assigned peer id',
               'transportStarted': r'networkclient:connect|connecting to|connect to server',
               'transportRejected': r'connection attempt failed|failed to connect|connection rejected',
+              'transportClosed': r'connection[ _-]*(?:closed|lost)|disconnected from',
               'replicationStarted': r'JoinDataItem|join snapshot|CreateClientReplicator',
               'trustRejected': r'trust check failed',
               'graphicsError': r'failed to initialize (?:graphics|metal)|no suitable graphics',
               'timedOut': r'connection (?:timed out|timeout)|\(ID\s*=\s*17\)',
+              'customLogsLoaded': r'LoadClientSettingsFromLocal:\s*"\{|DFLogRakNetConnectTrace.*165',
           }
           events = dict.fromkeys(patterns, 0)
           categories = set()
@@ -92,12 +165,14 @@ jobs:
                   for line in stream.read().decode('utf-8', errors='replace').splitlines():
                       for name, pattern in patterns.items():
                           events[name] += bool(re.search(pattern, line, re.I))
-                      tag = re.search(r'\[(?:DF|F)Log::(Network(?:Join|Audit|Detailed)?|RakNetConnectTrace|GameJoin|GameJoinLoad|Graphics)\]', line)
+                      tag = re.search(r'\[(?:DF|F)Log::(Network(?:Join|JoinDetails|Audit|Detailed)?|RakNetConnectTrace|GameJoin|GameJoinLoad|Graphics|ClientSettings)\]', line)
                       if tag:
                           categories.add(tag[1])
           print('SORA_NATIVE_JOIN_SUMMARY ' + json.dumps({
               'launcherStages': sorted(stages), 'nativeLogCount': len(logs),
-              'logCategories': sorted(categories), 'events': events
+              'logCategories': sorted(categories), 'events': events,
+              'diagnostics': Path('diagnostics-mode').read_text().strip(),
+              'desktop': [json.loads(row) for row in Path('desktop-events.jsonl').read_text().splitlines()]
           }, sort_keys=True))
           if 'engine-process-started' not in stages:
               raise SystemExit('Native engine did not start')
