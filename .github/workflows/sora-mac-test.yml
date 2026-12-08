@@ -1,0 +1,89 @@
+name: SORA Mac check
+'on':
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  check-preview:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - name: Verify the 0.1.4 signature and start the launcher
+        shell: bash
+        run: |
+          /bin/bash <<'SORA_MAC_CHECK'
+          #!/bin/bash
+          # Test the published SORA 0.1.4 signing and startup steps on macOS.
+          # Usage: /bin/bash check_preview_014.sh [SORA-Mac-Preview-0.1.4.zip]
+          set -euo pipefail
+
+          if [[ $(/usr/bin/uname -s) != Darwin ]]; then
+              echo 'Run this check on a Mac. It uses macOS codesign and launches SoraMac.' >&2
+              exit 2
+          fi
+          if [[ $# -gt 1 ]]; then
+              echo 'Usage: /bin/bash check_preview_014.sh [SORA-Mac-Preview-0.1.4.zip]' >&2
+              exit 2
+          fi
+
+          release=0.1.4
+          archive_digest=aa99e1d9a24d9a777c00bd3b50d4fbc3268854e72f471a323248cbf5663d7d5e
+          temp_root=$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)
+          work=$(/usr/bin/mktemp -d "${temp_root%/}/sora-mac-test.XXXXXX")
+          cleanup() {
+              if [[ "$work" == "${temp_root%/}"/sora-mac-test.* && -d "$work" && ! -L "$work" ]]; then
+                  /bin/rm -rf -- "$work"
+              fi
+          }
+          trap cleanup EXIT
+
+          printf 'macOS %s (%s)\n' "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)"
+          if [[ $# == 1 ]]; then
+              /bin/cp -- "$1" "$work/preview.zip"
+          else
+              /usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                  --user-agent 'Mozilla/5.0 (SORA release verification)' --output "$work/preview.zip" \
+                  'https://soraproject.cc/SORA-Mac-Preview-0.1.4.zip'
+          fi
+          actual_digest=$(/usr/bin/shasum -a 256 "$work/preview.zip" | /usr/bin/awk '{print $1}')
+          if [[ "$actual_digest" != "$archive_digest" ]]; then
+              echo 'The file differs from the published 0.1.4 archive.' >&2
+              exit 1
+          fi
+          echo 'Published archive verified.'
+
+          /usr/bin/ditto -x -k "$work/preview.zip" "$work/outer"
+          wrapper="$work/outer/SORA Mac Preview/Install SORA.command"
+          offset=$(/usr/bin/awk -F= '/^payload_offset=[0-9]+$/ {print $2; exit}' "$wrapper")
+          [[ "$offset" =~ ^[0-9]+$ ]]
+          /usr/bin/tail -c "+$offset" "$wrapper" > "$work/payload.zip"
+          /usr/bin/ditto -x -k "$work/payload.zip" "$work/inner"
+          package_dir="$work/inner/SORA Mac Preview"
+          payload="$package_dir/.sora-install"
+          (cd "$package_dir" && /usr/bin/shasum -a 256 -c "$payload/SHA256SUMS" > /dev/null)
+
+          required=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$payload/SORA.app/Contents/Info.plist")
+          if ! /usr/bin/awk -v installed="$(/usr/bin/sw_vers -productVersion)" -v required="$required" \
+              -f "$payload/version-check.awk"; then
+              echo "This check needs macOS $required or newer." >&2
+              exit 1
+          fi
+          if [[ $(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true) == 1 ]] &&
+              ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo 'This Intel preview requires Rosetta on Apple silicon.' >&2
+              exit 1
+          fi
+
+          candidate="$work/SORA Mac Preview.app"
+          /usr/bin/ditto "$payload/SORA.app" "$candidate"
+          # Execute exactly the signing/startup section of the SHA-pinned release.
+          # Stop before the installer touches certificates, hosts, or LaunchServices.
+          /usr/bin/awk '
+              $0 == "phase=\"preparing code signatures\"" { start=1 }
+              $0 == "phase=\"configuring the SORA certificate\"" { if (start) end=1; exit }
+              start { print }
+              END { if (!start || !end) exit 1 }
+          ' "$package_dir/Install SORA.command" > "$work/sign-and-start.sh"
+          export candidate payload release
+          /bin/bash -e -u -o pipefail "$work/sign-and-start.sh"
+          echo 'PASS: Published SORA 0.1.4 signature and launcher startup.'
+          SORA_MAC_CHECK
