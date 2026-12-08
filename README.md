@@ -1,0 +1,1 @@
+# sora-mac-preview-check
