@@ -209,4 +209,14 @@ jobs:
           }, sort_keys=True))
           if 'engine-process-started' not in stages:
               raise SystemExit('Native engine did not start')
+          # A running engine is not proof of an accepted game connection.
+          desktop = [json.loads(row) for row in Path('desktop-events.jsonl').read_text().splitlines()]
+          terminal_errors = {'error279', 'error610', 'id24', 'outOfDate', 'failedToConnect', 'disconnected'}
+          visible_errors = sorted({marker for snapshot in desktop for marker in snapshot.get('markers', []) if marker in terminal_errors})
+          rejected = [name for name in ('invalidPassword', 'invalidTicket', 'versionRejected', 'transportRejected', 'trustRejected', 'graphicsError', 'timedOut', 'transportClosed') if events[name]]
+          if rejected or visible_errors:
+              raise SystemExit('Native join failed: ' + ', '.join(rejected + visible_errors))
+          if not logs or not events['transportAccepted'] or not events['replicationStarted']:
+              raise SystemExit('Native join unconfirmed: missing transport acceptance or replication evidence')
+          print('SORA_NATIVE_JOIN_VERDICT transport-and-replication-confirmed')
           PY
