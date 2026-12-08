@@ -49,6 +49,29 @@ jobs:
           SORA_INSTALL_CHECK_ONLY=1 /bin/bash stage-player.sh
           codesign --verify --deep --strict "$SORA_TEST_PLAYER"
           "$SORA_TEST_PLAYER/Contents/MacOS/SoraMac" --version
+          # Record the exact native engine build, not only the wrapper version.
+          python3 - "$SORA_TEST_PLAYER/Contents/Helpers/SoraGame.app" <<'PY'
+          import hashlib, json, plistlib, subprocess, sys
+          from pathlib import Path
+          app = Path(sys.argv[1])
+          with (app / 'Contents/Info.plist').open('rb') as stream:
+              plist = plistlib.load(stream)
+          executable_name = plist['CFBundleExecutable']
+          if Path(executable_name).name != executable_name:
+              raise SystemExit('Unexpected engine executable name')
+          executable = app / 'Contents/MacOS' / executable_name
+          digest = hashlib.sha256()
+          with executable.open('rb') as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                  digest.update(chunk)
+          result = {
+              'bundleVersion': str(plist.get('CFBundleVersion', 'unknown')),
+              'shortVersion': str(plist.get('CFBundleShortVersionString', 'unknown')),
+              'architecture': subprocess.check_output(['/usr/bin/lipo', '-archs', str(executable)], text=True).strip(),
+              'sha256': digest.hexdigest(),
+          }
+          print('SORA_NATIVE_ENGINE_BUILD ' + json.dumps(result, sort_keys=True))
+          PY
           cert="$SORA_TEST_PLAYER/Contents/Resources/sora-root.pem"
           for host in www.silrev.biz assetgame.silrev.biz clientsettingscdn.silrev.biz clientsettings.silrev.biz; do
             printf '46.8.237.19 %s\n' "$host"
@@ -149,6 +172,7 @@ jobs:
             exit 1
           fi
           touch native-start
+          date -u '+SORA_NATIVE_JOIN_START %Y-%m-%dT%H:%M:%SZ'
           app="$PWD/SORA Mac Preview.app"
           lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
           "$lsregister" -f "$app"
@@ -176,7 +200,9 @@ jobs:
           patterns = {
               'invalidPassword': r'invalid[ _-]*password',
               'invalidTicket': r'invalid[ _-]*(?:client[ _-]*)?ticket|ticket[ _-]*verification[ _-]*failed',
-              'versionRejected': r'out of date|incompatible protocol|protocol mismatch|\(ID\s*=\s*24\)',
+              'versionRejected': r'incompatible protocol|protocol mismatch',
+              'id24': r'\bID\s*=\s*24\b',
+              'outOfDateMessage': r'out of date',
               'transportAccepted': r'connection[ -]?accepted|assigned peer id',
               'transportStarted': r'networkclient:connect|connecting to|connect to server',
               'transportRejected': r'connection attempt failed|failed to connect|connection rejected',
@@ -192,6 +218,9 @@ jobs:
           }
           events = dict.fromkeys(patterns, 0)
           categories = set()
+          # Keep raw native logs local; only report ports on SORA's known host.
+          endpoint_ports = set()
+          endpoint_pattern = re.compile(r'(?<![\w.-])(?:46\.8\.237\.19|(?:[a-z0-9-]+\.)*silrev\.biz)(?:\s*[:|]\s*|\s+port\s*[:=]?\s*)(\d{1,5})(?!\d)', re.I)
           for file in sorted(logs | {Path('launcher-console.log')}):
               with file.open('rb') as stream:
                   stream.seek(max(file.stat().st_size - 4000000, 0))
@@ -201,12 +230,25 @@ jobs:
                       tag = re.search(r'\[(?:DF|F)Log::(Network(?:Join|JoinDetails|Audit|Detailed)?|RakNetConnectTrace|GameJoin|GameJoinLoad|Graphics|ClientSettings)\]', line)
                       if tag:
                           categories.add(tag[1])
+                          if tag[1].startswith(('Network', 'RakNet', 'GameJoin')):
+                              endpoint_ports.update(int(m[1]) for m in endpoint_pattern.finditer(line) if 1024 <= int(m[1]) <= 65535)
           print('SORA_NATIVE_JOIN_SUMMARY ' + json.dumps({
               'launcherStages': sorted(stages), 'nativeLogCount': len(logs),
               'logCategories': sorted(categories), 'events': events,
+              'soraEndpointPortCandidates': sorted(endpoint_ports),
               'diagnostics': Path('diagnostics-mode').read_text().strip(),
               'desktop': [json.loads(row) for row in Path('desktop-events.jsonl').read_text().splitlines()]
           }, sort_keys=True))
           if 'engine-process-started' not in stages:
               raise SystemExit('Native engine did not start')
+          # A running engine is not proof of an accepted game connection.
+          desktop = [json.loads(row) for row in Path('desktop-events.jsonl').read_text().splitlines()]
+          terminal_errors = {'error279', 'error610', 'id24', 'outOfDate', 'failedToConnect', 'disconnected'}
+          visible_errors = sorted({marker for snapshot in desktop for marker in snapshot.get('markers', []) if marker in terminal_errors})
+          rejected = [name for name in ('invalidPassword', 'invalidTicket', 'id24', 'versionRejected', 'transportRejected', 'trustRejected', 'graphicsError', 'timedOut', 'transportClosed') if events[name]]
+          if rejected or visible_errors:
+              raise SystemExit('Native join failed: ' + ', '.join(rejected + visible_errors))
+          if not logs or not events['transportAccepted'] or not events['replicationStarted']:
+              raise SystemExit('Native join unconfirmed: missing transport acceptance or replication evidence')
+          print('SORA_NATIVE_JOIN_VERDICT transport-and-replication-confirmed')
           PY
