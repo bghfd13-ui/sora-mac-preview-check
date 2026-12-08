@@ -1,6 +1,11 @@
 name: SORA Mac authenticated join
 on:
   workflow_dispatch:
+    inputs:
+      match_encryption:
+        description: Match the transport format of the deployed RCC
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -10,6 +15,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Verify the published preview
+        env:
+          SORA_MATCH_ENCRYPTION: ${{ inputs.match_encryption }}
         shell: bash
         run: |
           set -euo pipefail
@@ -44,27 +51,41 @@ jobs:
           sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert"
           curl --fail --silent --show-error --cacert "$cert" 'https://www.silrev.biz/Game/PlaceLauncher.ashx?request=RequestGame&placeId=0' -o /dev/null
           engine="$SORA_TEST_PLAYER/Contents/Helpers/SoraGame.app"
-          settings="$engine/Contents/MacOS/ClientSettings"
+          settings="$engine/Contents/Resources/ClientSettings"
+          settings_link="$engine/Contents/MacOS/ClientSettings"
           test ! -e "$settings"
+          test ! -e "$settings_link"
           mkdir "$settings"
-          cat > "$settings/ClientAppSettings.json" <<'JSON'
-          {
-            "FLogNetwork": "7",
-            "FLogClientSettings": "7",
-            "DFLogRakNetConnectTrace": "165",
-            "DFLogNetworkJoin": "140",
-            "DFLogNetworkJoinDetails": "141"
+          ln -s ../Resources/ClientSettings "$settings_link"
+          python3 - "$settings/ClientAppSettings.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          settings = {
+              "FLogNetwork": "7",
+              "FLogClientSettings": "7",
+              "DFLogRakNetConnectTrace": "165",
+              "DFLogNetworkJoin": "140",
+              "DFLogNetworkJoinDetails": "141",
           }
-          JSON
+          if os.environ.get("SORA_MATCH_ENCRYPTION") == "true":
+              settings["DFFlagTrustVersionedEncryptionFormat"] = False
+              settings["DFFlagUseCharArrayForKeyMaterial"] = False
+          Path(sys.argv[1]).write_text(json.dumps(settings))
+          PY
           echo 'disabled' > diagnostics-mode
           if codesign --force --sign - "$engine" && codesign --force --sign - "$SORA_TEST_PLAYER" && codesign --verify --deep --strict "$SORA_TEST_PLAYER"; then
             echo 'staged' > diagnostics-mode
           else
+            rm "$settings_link"
             rm "$settings/ClientAppSettings.json"
             rmdir "$settings"
             codesign --force --sign - "$engine"
             codesign --force --sign - "$SORA_TEST_PLAYER"
             codesign --verify --deep --strict "$SORA_TEST_PLAYER"
+            if [[ "$SORA_MATCH_ENCRYPTION" == true ]]; then
+              echo 'Could not load a signed test bundle with the matching transport format'
+              exit 1
+            fi
           fi
           cat > desktop.swift <<'SWIFT'
           import AppKit
@@ -156,6 +177,8 @@ jobs:
               'graphicsError': r'failed to initialize (?:graphics|metal)|no suitable graphics',
               'timedOut': r'connection (?:timed out|timeout)|\(ID\s*=\s*17\)',
               'customLogsLoaded': r'LoadClientSettingsFromLocal:\s*"\{|DFLogRakNetConnectTrace.*165',
+              'formatFlagFalse': r'DFFlagTrustVersionedEncryptionFormat["\s]*:\s*"?false',
+              'arrayFlagFalse': r'DFFlagUseCharArrayForKeyMaterial["\s]*:\s*"?false',
           }
           events = dict.fromkeys(patterns, 0)
           categories = set()
