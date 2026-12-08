@@ -172,6 +172,7 @@ jobs:
             exit 1
           fi
           touch native-start
+          date -u '+SORA_NATIVE_JOIN_START %Y-%m-%dT%H:%M:%SZ'
           app="$PWD/SORA Mac Preview.app"
           lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
           "$lsregister" -f "$app"
@@ -217,6 +218,9 @@ jobs:
           }
           events = dict.fromkeys(patterns, 0)
           categories = set()
+          # Keep raw native logs local; only report ports on SORA's known host.
+          endpoint_ports = set()
+          endpoint_pattern = re.compile(r'(?<![\w.-])(?:46\.8\.237\.19|(?:[a-z0-9-]+\.)*silrev\.biz)(?:\s*[:|]\s*|\s+port\s*[:=]?\s*)(\d{1,5})(?!\d)', re.I)
           for file in sorted(logs | {Path('launcher-console.log')}):
               with file.open('rb') as stream:
                   stream.seek(max(file.stat().st_size - 4000000, 0))
@@ -226,9 +230,12 @@ jobs:
                       tag = re.search(r'\[(?:DF|F)Log::(Network(?:Join|JoinDetails|Audit|Detailed)?|RakNetConnectTrace|GameJoin|GameJoinLoad|Graphics|ClientSettings)\]', line)
                       if tag:
                           categories.add(tag[1])
+                          if tag[1].startswith(('Network', 'RakNet', 'GameJoin')):
+                              endpoint_ports.update(int(m[1]) for m in endpoint_pattern.finditer(line) if 1024 <= int(m[1]) <= 65535)
           print('SORA_NATIVE_JOIN_SUMMARY ' + json.dumps({
               'launcherStages': sorted(stages), 'nativeLogCount': len(logs),
               'logCategories': sorted(categories), 'events': events,
+              'soraEndpointPortCandidates': sorted(endpoint_ports),
               'diagnostics': Path('diagnostics-mode').read_text().strip(),
               'desktop': [json.loads(row) for row in Path('desktop-events.jsonl').read_text().splitlines()]
           }, sort_keys=True))
