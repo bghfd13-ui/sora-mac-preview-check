@@ -76,21 +76,28 @@ jobs:
               'invalidPassword': r'invalid[ _-]*password',
               'invalidTicket': r'invalid[ _-]*(?:client[ _-]*)?ticket|ticket[ _-]*verification[ _-]*failed',
               'versionRejected': r'out of date|incompatible protocol|protocol mismatch|\(ID\s*=\s*24\)',
-              'transportAccepted': r'connection accepted|assigned peer id',
+              'transportAccepted': r'connection[ -]?accepted|assigned peer id',
+              'transportStarted': r'networkclient:connect|connecting to|connect to server',
+              'transportRejected': r'connection attempt failed|failed to connect|connection rejected',
               'replicationStarted': r'JoinDataItem|join snapshot|CreateClientReplicator',
               'trustRejected': r'trust check failed',
               'graphicsError': r'failed to initialize (?:graphics|metal)|no suitable graphics',
               'timedOut': r'connection (?:timed out|timeout)|\(ID\s*=\s*17\)',
           }
           events = dict.fromkeys(patterns, 0)
+          categories = set()
           for file in sorted(logs | {Path('launcher-console.log')}):
               with file.open('rb') as stream:
                   stream.seek(max(file.stat().st_size - 4000000, 0))
                   for line in stream.read().decode('utf-8', errors='replace').splitlines():
                       for name, pattern in patterns.items():
                           events[name] += bool(re.search(pattern, line, re.I))
+                      tag = re.search(r'\[(?:DF|F)Log::(Network(?:Join|Audit|Detailed)?|RakNetConnectTrace|GameJoin|GameJoinLoad|Graphics)\]', line)
+                      if tag:
+                          categories.add(tag[1])
           print('SORA_NATIVE_JOIN_SUMMARY ' + json.dumps({
-              'launcherStages': sorted(stages), 'nativeLogCount': len(logs), 'events': events
+              'launcherStages': sorted(stages), 'nativeLogCount': len(logs),
+              'logCategories': sorted(categories), 'events': events
           }, sort_keys=True))
           if 'engine-process-started' not in stages:
               raise SystemExit('Native engine did not start')
