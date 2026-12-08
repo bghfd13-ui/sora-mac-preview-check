@@ -1,0 +1,118 @@
+name: Test SORA Mac installer and Play
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/test-mac-play.yml]
+permissions:
+  actions: read
+jobs:
+  test:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - name: Download the exact disk image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          /usr/bin/sw_vers
+          uname -m
+          curl --fail --silent --show-error --location --retry 2 \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/bghfd13-ui/sora-mac-preview-check/actions/artifacts/16176437626/zip \
+            --output setup.zip
+          echo 'fde8261f7a779f8d151914dae177e1e47384f085ef57282d3d35ac484c8af08c  setup.zip' | shasum -a 256 -c
+          unzip -q setup.zip SORA-Mac-Setup-0.1.4-preview.dmg
+          echo '43b42710d3a14a071c07c98d30b0440c0b9aaf6efcb1867b23f3e2b382ca31f7  SORA-Mac-Setup-0.1.4-preview.dmg' | shasum -a 256 -c
+      - name: Launch setup and send a Play event to the signed client
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "${RUNNER_TEMP}/sora-test.XXXXXX")
+          mount="$work/mounted"
+          mkdir "$mount"
+          trap '/usr/bin/hdiutil detach "$mount" || true' EXIT
+          /usr/bin/hdiutil attach -nobrowse -readonly -mountpoint "$mount" SORA-Mac-Setup-0.1.4-preview.dmg
+          setup="$mount/Install SORA.app"
+          /usr/bin/codesign --verify --deep --strict "$setup"
+          "$setup/Contents/MacOS/SoraSetup" --check-only
+
+          # Observe the real setup window, without clicking Install or changing trust.
+          cat > "$work/desktop.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Metal
+          let argument = CommandLine.arguments[1]
+          if argument == "capabilities" {
+              print("screens=\(NSScreen.screens.count) metal=\(MTLCreateSystemDefaultDevice() != nil)")
+          } else {
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+              let count = windows.filter {
+                  let owner = $0[kCGWindowOwnerName as String] as? String ?? ""
+                  let layer = $0[kCGWindowLayer as String] as? Int ?? -1
+                  return layer == 0 && owner.localizedCaseInsensitiveContains(argument)
+              }.count
+              print(count)
+          }
+          SWIFT
+          xcrun swiftc "$work/desktop.swift" -o "$work/desktop"
+          "$work/desktop" capabilities
+          /usr/bin/open -n -a "$setup" || true
+          for attempt in 1 2 3 4 5; do
+              setup_windows=$("$work/desktop" 'Install SORA')
+              if [[ "$setup_windows" == 0 ]]; then setup_windows=$("$work/desktop" SoraSetup); fi
+              if [[ "$setup_windows" != 0 ]]; then break; fi
+              sleep 1
+          done
+          echo "setup_window_count=$setup_windows"
+          /usr/bin/pkill -x SoraSetup || true
+
+          # Keep the original signed installer intact. In a separate fixture use
+          # its check-mode staging/signing code and retain the signed result.
+          resources="$setup/Contents/Resources"
+          /usr/bin/ditto -x -k "$resources/player.zip" "$work/payload"
+          export SORA_GUI_PACKAGE="$work/payload/SORA Mac Preview"
+          export SORA_TEST_PLAYER="$work/SORA Mac Preview.app"
+          python3 - "$resources/install-player.sh" "$work/stage-player.sh" <<'PY'
+          import sys
+          from pathlib import Path
+          worker = Path(sys.argv[1]).read_text()
+          checkpoint = 'if [[ -n "$check_root" ]]; then exit 0; fi'
+          assert worker.count(checkpoint) == 1
+          replacement = 'if [[ -n "$check_root" ]]; then /usr/bin/ditto "$candidate" "$SORA_TEST_PLAYER"; exit 0; fi'
+          Path(sys.argv[2]).write_text(worker.replace(checkpoint, replacement, 1))
+          PY
+          SORA_INSTALL_CHECK_ONLY=1 /bin/bash "$work/stage-player.sh"
+          /usr/bin/codesign --verify --deep --strict "$SORA_TEST_PLAYER"
+          "$SORA_TEST_PLAYER/Contents/MacOS/SoraMac" --self-test
+          lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          "$lsregister" -f "$SORA_TEST_PLAYER"
+          trap '"$lsregister" -u "$SORA_TEST_PLAYER" || true; /usr/bin/hdiutil detach "$mount" || true' EXIT
+          log="$HOME/Library/Application Support/SORA/MacPreview/launcher.log"
+
+          # Same URL scheme as the website, with a deliberately invalid ticket.
+          # This measures LaunchServices, the AppKit event handler and engine
+          # startup. A real authenticated game join is a separate test.
+          /usr/bin/open 'sora-player:1+launchmode:play+clientversion:2021M+gameinfo:sora-macos-qa-no-session+placelauncherurl:https%3A%2F%2Fsoraproject.cc%2FGame%2FPlaceLauncher.ashx%3Frequest%3DRequestGame%26placeId%3D0' || true
+          for attempt in $(seq 1 20); do
+              if [[ -f "$log" ]] && grep -q 'engine-process-started' "$log"; then break; fi
+              sleep 1
+          done
+          if [[ -f "$log" ]]; then
+              grep -E ' (launch-request-2021M|engine-process-started|engine-process-exited-[0-9-]+|launch-validation-failed|launch-start-failed|launcher-start-error|url-event-error)$' "$log" || true
+          fi
+          if [[ ! -f "$log" ]] || ! grep -q 'launch-request-2021M' "$log" || ! grep -q 'engine-process-started' "$log"; then
+              echo 'FAIL: The Play URL did not result in an engine start.' >&2
+              exit 1
+          fi
+          echo 'PASS: macOS delivered a Play URL to the packaged launcher and the launcher started the engine.'
+          sleep 5
+          echo "player_window_count=$("$work/desktop" Roblox)"
+          grep ' engine-process-exited-' "$log" || true
+          if /usr/bin/pgrep -x RobloxPlayer >/dev/null; then
+              echo 'engine_alive_after_5s=yes'
+          else
+              echo 'engine_alive_after_5s=no'
+          fi
