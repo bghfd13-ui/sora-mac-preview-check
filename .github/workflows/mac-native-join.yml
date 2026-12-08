@@ -141,10 +141,11 @@ jobs:
             exit 1
           fi
           touch native-start
-          launcher="$PWD/SORA Mac Preview.app/Contents/MacOS/SoraMac"
-          /usr/bin/env -u SORA_MAC_QA_LINK "$launcher" "$SORA_MAC_QA_LINK" > launcher-console.log 2>&1 &
-          launcher_pid=$!
-          trap 'kill "$launcher_pid" 2>/dev/null || true' EXIT
+          app="$PWD/SORA Mac Preview.app"
+          lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          "$lsregister" -f "$app"
+          trap '"$lsregister" -u "$app" || true' EXIT
+          /usr/bin/env -u SORA_MAC_QA_LINK /usr/bin/open "$SORA_MAC_QA_LINK" > launcher-console.log 2>&1
           unset SORA_MAC_QA_LINK
           for interval in 25 30 30; do
             sleep "$interval"
